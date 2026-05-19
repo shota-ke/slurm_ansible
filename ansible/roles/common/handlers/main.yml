@@ -1,0 +1,15 @@
+---
+# Common Role Handlers
+
+- name: Update GRUB and reboot for cgroup v2
+  ansible.builtin.command: update-grub
+  notify: Reboot for cgroup v2
+
+- name: Reboot for cgroup v2
+  ansible.builtin.reboot:
+    msg: "Rebooting to enable cgroup v2"
+    connect_timeout: 5
+    reboot_timeout: 600
+    pre_reboot_delay: 0
+    post_reboot_delay: 30
+    test_command: test -f /sys/fs/cgroup/cgroup.controllers

@@ -1,0 +1,79 @@
+---
+- name: Determine architecture
+  ansible.builtin.set_fact:
+    arch_type: "{{ 'amd64' if ansible_architecture == 'x86_64' else 'arm64' }}"
+
+# NOTE: DCGM Exporter mainly supports amd64 with NIVIDA GPUs.
+# For local Mac arm64 testing, we will skip actual installation to avoid failures, 
+# or install but expect it to not find GPUs.
+# However, usually DCGM exporter runs as a Docker container.
+# Since Docker dev nodes can themselves be containers,
+# running docker-in-docker is complex.
+# We will try to run the binary if available, or just skip if no nvidia-smi.
+
+- name: Check for NVIDIA GPU
+  ansible.builtin.command: which nvidia-smi
+  register: nvidia_check
+  failed_when: false
+  changed_when: false
+
+- name: Install DCGM Exporter (only if NVIDIA GPU present)
+  block:
+    - name: Add NVIDIA repository key
+      ansible.builtin.get_url:
+        url: https://nvidia.github.io/libnvidia-container/gpgkey
+        dest: /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+        mode: '0644'
+    - name: Check if Docker is available
+      ansible.builtin.command: docker --version
+      register: docker_check
+      ignore_errors: true
+      changed_when: false
+      failed_when: false
+
+    # Docker Installation (Preferred if Docker is available)
+    - name: Run DCGM Exporter container
+      community.docker.docker_container:
+        name: dcgm-exporter
+        image: nvidia/dcgm-exporter:3.3.5-3.4.0-ubuntu22.04
+        state: started
+        restart_policy: always
+        ports:
+          - "9400:9400"
+        capabilities:
+          - SYS_ADMIN
+        runtime: nvidia
+      when: 
+        - docker_check.rc == 0
+        - nvidia_check.rc == 0
+
+    # Bare Metal Installation (Fallback if Docker is missing)
+    - name: Install DCGM via Snap (Bare Metal)
+      block:
+        - name: Ensure Datacenter GPU Manager apt package is absent (to avoid conflict)
+          ansible.builtin.apt:
+            name: datacenter-gpu-manager
+            state: absent
+
+        - name: Install DCGM via Snap
+          community.general.snap:
+            name: dcgm
+            state: present
+            channel: v3/stable
+
+        - name: Connect snap interfaces
+          ansible.builtin.command: snap connect dcgm:hardware-observe
+          changed_when: false
+          ignore_errors: true
+          
+        - name: Start DCGM Exporter service (snap)
+          ansible.builtin.command: snap start dcgm.dcgm-exporter
+          changed_when: false
+          ignore_errors: true
+
+      when: 
+        - docker_check.rc != 0
+        - nvidia_check.rc == 0
+      become: true
+
+  when: nvidia_check.rc == 0

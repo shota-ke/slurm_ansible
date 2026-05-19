@@ -1,0 +1,398 @@
+---
+# SlurmDBD role - install and configure MariaDB plus SlurmDBD.
+# Runs on the Slurm control node.
+
+# ============================================
+# MariaDB installation and setup
+# ============================================
+
+- name: Install MariaDB
+  ansible.builtin.apt:
+    name:
+      - mariadb-server
+      - libmariadb-dev
+      - python3-mysqldb
+    state: present
+
+- name: Start MariaDB service (systemd)
+  ansible.builtin.service:
+    name: mariadb
+    state: started
+    enabled: true
+  when: ansible_virtualization_type != 'docker'
+
+- name: Check if MariaDB is running (Docker environment)
+  ansible.builtin.command: pgrep mysqld
+  register: docker_mariadb_running
+  changed_when: false
+  failed_when: false
+  when: ansible_virtualization_type == 'docker'
+
+- name: Start MariaDB manually (Docker environment)
+  ansible.builtin.shell: |
+    service mariadb start || mysqld_safe &
+    sleep 2
+  when: 
+    - ansible_virtualization_type == 'docker'
+    - docker_mariadb_running.rc != 0
+
+- name: Wait for MariaDB to be ready
+  ansible.builtin.shell: |
+    for i in $(seq 1 10); do
+      mysqladmin ping 2>/dev/null && exit 0
+      sleep 1
+    done
+    exit 1
+  changed_when: false
+
+- name: Create SlurmDBD database
+  community.mysql.mysql_db:
+    name: "{{ slurmdbd_db_name }}"
+    state: present
+    login_unix_socket: /run/mysqld/mysqld.sock
+
+- name: Create SlurmDBD database user
+  community.mysql.mysql_user:
+    name: "{{ slurmdbd_db_user }}"
+    password: "{{ slurmdbd_db_password }}"
+    priv: "{{ slurmdbd_db_name }}.*:ALL"
+    host: localhost
+    state: present
+    login_unix_socket: /run/mysqld/mysqld.sock
+
+# ============================================
+# SlurmDBD configuration
+# ============================================
+
+- name: Ensure SlurmDBD log file exists with correct ownership
+  ansible.builtin.copy:
+    dest: "{{ slurmdbd_log_file }}"
+    content: ""
+    force: false
+    owner: slurm
+    group: slurm
+    mode: '0644'
+
+- name: Deploy slurmdbd.conf
+  ansible.builtin.template:
+    src: slurmdbd.conf.j2
+    dest: /usr/local/etc/slurmdbd.conf
+    owner: slurm
+    group: slurm
+    mode: '0600'
+  notify: Restart slurmdbd
+
+- name: Remove legacy supervisor config for SlurmDBD
+  ansible.builtin.file:
+    path: /etc/supervisor/conf.d/slurmdbd.conf
+    state: absent
+  notify: 
+    - Restart slurmdbd
+
+- name: Enable and start slurmdbd (systemd)
+  ansible.builtin.service:
+    name: slurmdbd
+    state: started
+    enabled: true
+  when: 
+    - ansible_virtualization_type != 'docker'
+    - slurm_start_services | default(true) | bool
+
+- name: Check if slurmdbd is already running (Docker environment)
+  ansible.builtin.command: pgrep slurmdbd
+  register: docker_slurmdbd_running
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_virtualization_type == 'docker'
+    - slurm_start_services | default(true) | bool
+
+- name: Start slurmdbd manually (Docker environment)
+  ansible.builtin.shell: |
+    /usr/local/sbin/slurmdbd -D &
+  async: 10
+  poll: 0
+  when: 
+    - ansible_virtualization_type == 'docker'
+    - slurm_start_services | default(true) | bool
+    - docker_slurmdbd_running.rc != 0
+
+- name: Verify slurmdbd is running
+  ansible.builtin.shell: pgrep -a slurmdbd
+  register: slurmdbd_check
+  changed_when: false
+  failed_when: slurmdbd_check.rc != 0
+  ignore_errors: true
+  when: slurm_start_services | default(true) | bool
+
+# ============================================
+# Minimal slurm.conf for sacctmgr on the control node
+# ============================================
+
+- name: Deploy minimal slurm.conf for sacctmgr on control node
+  ansible.builtin.copy:
+    dest: /usr/local/etc/slurm.conf
+    content: |
+      ClusterName={{ slurm_cluster_name | default('example-cluster') }}
+      SlurmctldHost={{ slurm_controller_host | default('controller') }}
+      AuthType=auth/munge
+      AccountingStorageType=accounting_storage/slurmdbd
+      AccountingStorageHost=localhost
+      AccountingStoragePort={{ slurmdbd_port }}
+    owner: slurm
+    group: slurm
+    mode: '0644'
+    force: false  # Preserve a real existing slurm.conf.
+
+# ============================================
+# Cluster and account registration
+# ============================================
+
+- name: Check if cluster is already registered
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -n list cluster {{ slurm_cluster_name | default('example-cluster') }} 2>/dev/null | grep -q '{{ slurm_cluster_name | default("example-cluster") }}'
+  register: cluster_check
+  changed_when: false
+  failed_when: false
+
+- name: Register cluster in SlurmDBD
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -i add cluster {{ slurm_cluster_name | default('example-cluster') }}
+  register: cluster_add
+  when: 
+    - cluster_check.rc != 0
+    - slurm_start_services | default(true) | bool
+  changed_when: "'Adding Cluster' in cluster_add.stdout"
+  failed_when: cluster_add.rc is defined and cluster_add.rc != 0 and 'already exists' not in cluster_add.stdout
+  ignore_errors: true
+
+- name: Check if default account exists
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -n list account root 2>/dev/null | grep -q 'root'
+  register: account_check
+  changed_when: false
+  failed_when: false
+
+- name: Create default account
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -i add account root Description="Default account" Organization="Lab"
+  register: default_account_add
+  when: 
+    - account_check.rc != 0
+    - slurm_start_services | default(true) | bool
+  changed_when: "'Adding Account' in default_account_add.stdout"
+  failed_when: default_account_add.rc is defined and default_account_add.rc != 0 and 'already exists' not in default_account_add.stdout
+  ignore_errors: true
+
+- name: Check if root user is associated
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -n list user root 2>/dev/null | grep -q 'root'
+  register: user_check
+  changed_when: false
+  failed_when: false
+
+- name: Associate root user with default account
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -i add user root DefaultAccount=root
+  register: root_user_add
+  when: 
+    - user_check.rc != 0
+    - slurm_start_services | default(true) | bool
+  changed_when: "'Adding User' in root_user_add.stdout"
+  failed_when: root_user_add.rc is defined and root_user_add.rc != 0 and 'already exists' not in root_user_add.stdout
+  ignore_errors: true
+
+# ============================================
+# Slurm accounting account and user auto-registration
+# ============================================
+
+- name: Check if default Slurm account exists
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -n list account {{ slurm_account_name | quote }} 2>/dev/null | grep -q {{ slurm_account_name | quote }}
+  register: slurm_account_check
+  changed_when: false
+  failed_when: false
+
+- name: Create default Slurm account
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -i add account {{ slurm_account_name | quote }} Description={{ slurm_account_description | quote }} Organization={{ slurm_account_organization | quote }}
+  register: slurm_account_add
+  when:
+    - slurm_account_check.rc != 0
+    - slurm_start_services | default(true) | bool
+  changed_when: "'Adding Account' in slurm_account_add.stdout"
+  failed_when: slurm_account_add.rc is defined and slurm_account_add.rc != 0 and 'already exists' not in slurm_account_add.stdout
+  ignore_errors: true
+
+- name: Get users in configured account group
+  ansible.builtin.shell: "getent group {{ slurm_account_group | quote }} | awk -F: '{print $4}' | tr ',' '\n' | grep -v '^$'"
+  register: slurm_account_users
+  changed_when: false
+  failed_when: false
+
+- name: Check existing users in SlurmDBD
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -n -p list user | cut -d'|' -f1
+  register: existing_slurm_users
+  changed_when: false
+  failed_when: false
+
+- name: Auto-register configured account users to SlurmDBD
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -i add user {{ item | quote }} DefaultAccount={{ slurm_account_name | quote }}
+  loop: "{{ slurm_account_users.stdout_lines }}"
+  when: 
+    - slurm_start_services | default(true) | bool
+    - slurm_account_users.stdout_lines | length > 0
+    - item not in existing_slurm_users.stdout_lines
+  register: auto_user_add
+  changed_when: "'Adding User' in auto_user_add.stdout"
+  ignore_errors: true
+
+# ============================================
+# QOS configuration
+# ============================================
+
+- name: Gather existing QOS names
+  ansible.builtin.shell: |
+    /usr/local/bin/sacctmgr -n -p list qos 2>/dev/null | cut -d'|' -f1
+  register: existing_qos_names
+  changed_when: false
+  failed_when: false
+  when: slurm_start_services | default(true) | bool
+
+- name: Create QOS entries
+  ansible.builtin.shell: >
+    /usr/local/bin/sacctmgr -i add qos {{ item.name }}
+    Priority={{ item.priority }}
+    {% if item.max_wall is defined and item.max_wall %}MaxWall={{ item.max_wall }}{% endif %}
+    {% if item.preempt_mode is defined and item.preempt_mode %}PreemptMode={{ item.preempt_mode }}{% endif %}
+  loop: "{{ slurm_qos_list }}"
+  when:
+    - slurm_start_services | default(true) | bool
+    - item.name not in (existing_qos_names.stdout_lines | default([]))
+  register: qos_add
+  changed_when: "'Adding QOS' in qos_add.stdout"
+  ignore_errors: true
+
+- name: Update existing QOS entries (ensure attributes are current)
+  ansible.builtin.shell:
+    cmd: |
+      NAME="{{ item.name | default('') | lower | trim }}"
+      T_PRIO="{{ item.priority | default('') | trim }}"
+      T_WALL="{{ item.max_wall | default('') | trim }}"
+      T_PMODE="{{ item.preempt_mode | default('') | lower | trim }}"
+
+      # Normalize desired values for Slurm's output format.
+      T_WALL_COMPARE="$T_WALL"
+      T_WALL_UPPER=$(printf '%s' "$T_WALL" | tr '[:lower:]' '[:upper:]')
+      if [ "$T_WALL" = "-1" ] || [ "$T_WALL_UPPER" = "UNLIMITED" ]; then
+        T_WALL_COMPARE=""
+      fi
+
+      # Fetch current values with Name first to avoid column drift.
+      CURRENT=$(/usr/local/bin/sacctmgr -n -p show qos $NAME format=Name,Priority,MaxWall,PreemptMode 2>/dev/null | grep -i "^$NAME|")
+
+      C_PRIO=$(echo "$CURRENT" | cut -d'|' -f2)
+      C_WALL=$(echo "$CURRENT" | cut -d'|' -f3)
+      C_PMODE=$(echo "$CURRENT" | cut -d'|' -f4)
+
+      NEEDS_UPDATE=0
+      REASON=""
+
+      # Compare desired and current values.
+      if [ -n "$T_PRIO" ] && [ "$T_PRIO" != "$C_PRIO" ]; then NEEDS_UPDATE=1; REASON="$REASON Priority($C_PRIO -> $T_PRIO)"; fi
+      if [ -n "$T_WALL" ] && [ "$T_WALL_COMPARE" != "$C_WALL" ]; then NEEDS_UPDATE=1; REASON="$REASON MaxWall($C_WALL -> $T_WALL)"; fi
+      if [ -n "$T_PMODE" ] && [ "$T_PMODE" != "$C_PMODE" ]; then NEEDS_UPDATE=1; REASON="$REASON PreemptMode($C_PMODE -> $T_PMODE)"; fi
+
+      # Apply only when an attribute changed.
+      if [ $NEEDS_UPDATE -eq 1 ]; then
+        CMD="/usr/local/bin/sacctmgr -i modify qos $NAME set Priority=$T_PRIO"
+        if [ -n "$T_WALL" ]; then CMD="$CMD MaxWall=$T_WALL"; fi
+        if [ -n "$T_PMODE" ]; then CMD="$CMD PreemptMode=$T_PMODE"; fi
+        eval $CMD > /dev/null
+        echo "CHANGED: $REASON"
+      else
+        echo "OK (desired MaxWall: $T_WALL / current MaxWall: $C_WALL)"
+      fi
+  args:
+    executable: /bin/bash
+  loop: "{{ slurm_qos_list }}"
+  when:
+    - slurm_start_services | default(true) | bool
+    - item.name | lower in (existing_qos_names.stdout_lines | default([]))
+  register: qos_modify
+  changed_when: "'CHANGED' in qos_modify.stdout"
+  ignore_errors: true
+
+- name: Configure QOS preemption settings
+  ansible.builtin.shell: |
+    #!/bin/bash
+    NAME="{{ item.name | lower }}"
+    T_PREEMPT="{{ item.preempt | default('') | lower }}"
+
+    # Fetch the current Preempt setting.
+    CURRENT=$(/usr/local/bin/sacctmgr -n -p show qos $NAME format=Preempt 2>/dev/null | head -n 1 | cut -d'|' -f1)
+
+    if [ "$T_PREEMPT" != "$CURRENT" ]; then
+      /usr/local/bin/sacctmgr -i modify qos $NAME set Preempt=$T_PREEMPT > /dev/null
+      echo "CHANGED"
+    else
+      echo "OK"
+    fi
+  loop: "{{ slurm_qos_list | selectattr('preempt', 'defined') | list }}"
+  when:
+    - slurm_start_services | default(true) | bool
+    - item.preempt is defined and item.preempt != ""
+  register: qos_preempt_set
+  changed_when: "'CHANGED' in qos_preempt_set.stdout"
+  ignore_errors: true
+
+- name: Grant cluster access to all defined QOSs
+  ansible.builtin.shell: |
+    #!/bin/bash
+    CLUSTER="{{ slurm_cluster_name | default('example-cluster') }}"
+    # Desired QOS names, lowercase and comma-separated.
+    TARGET_QOS_RAW="{{ slurm_qos_list | map(attribute='name') | map('lower') | join(',') }}"
+
+    # Fetch the current QOS list from Slurm.
+    CURRENT_QOS_RAW=$(/usr/local/bin/sacctmgr -n -p show cluster $CLUSTER format=QOS 2>/dev/null | head -n 1 | cut -d'|' -f1)
+
+    # Sort both lists before comparing them.
+    TARGET_SORTED=$(echo "$TARGET_QOS_RAW" | tr ',' '\n' | grep -v '^$' | sort | tr '\n' ',' | sed 's/,$//')
+    CURRENT_SORTED=$(echo "$CURRENT_QOS_RAW" | tr ',' '\n' | grep -v '^$' | sort | tr '\n' ',' | sed 's/,$//')
+
+    # Apply only when the sorted lists differ.
+    if [ "$TARGET_SORTED" != "$CURRENT_SORTED" ]; then
+      /usr/local/bin/sacctmgr -i modify cluster $CLUSTER set QOS=$TARGET_SORTED > /dev/null
+      echo "CHANGED: ($CURRENT_SORTED -> $TARGET_SORTED)"
+    else
+      echo "OK"
+    fi
+  when:
+    - slurm_start_services | default(true) | bool
+  register: cluster_qos_access
+  changed_when: "'CHANGED' in cluster_qos_access.stdout"
+  ignore_errors: true
+
+- name: Ensure default QOS is set for the cluster
+  ansible.builtin.shell: |
+    #!/bin/bash
+    CLUSTER="{{ slurm_cluster_name | default('example-cluster') }}"
+    TARGET_DEF="{{ slurm_default_qos | default('medium') | lower }}"
+
+    # Fetch the current DefaultQOS.
+    CURRENT_DEF=$(/usr/local/bin/sacctmgr -n -p show cluster $CLUSTER format=DefaultQOS 2>/dev/null | head -n 1 | cut -d'|' -f1)
+
+    # Apply only when it changed.
+    if [ "$TARGET_DEF" != "$CURRENT_DEF" ]; then
+      /usr/local/bin/sacctmgr -i modify cluster $CLUSTER set DefaultQOS=$TARGET_DEF > /dev/null
+      echo "CHANGED: ($CURRENT_DEF -> $TARGET_DEF)"
+    else
+      echo "OK"
+    fi
+  when:
+    - slurm_start_services | default(true) | bool
+  register: cluster_qos_modify
+  changed_when: "'CHANGED' in cluster_qos_modify.stdout"
+  ignore_errors: true

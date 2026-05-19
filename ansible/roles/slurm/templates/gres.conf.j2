@@ -1,0 +1,30 @@
+# gres.conf - SLURM GPU resource configuration
+# {{ ansible_managed }}
+
+{% if slurm_auto_discover | default(true) %}
+{# Auto-discovery mode: use GPU facts gathered into hostvars. #}
+{% set compute_group = slurm_compute_group | default('gpu_servers') %}
+{% if groups[compute_group] is defined %}
+{% for host in groups[compute_group] %}
+{% set node = hostvars[host].slurm_discovered_node | default({}) %}
+{% if node.has_gpu | default(false) and node.gpu_count | default(0) | int > 0 %}
+{% for i in range(node.gpu_count | int) %}
+NodeName={{ node.name }} Name=gpu Type={{ node.gpu_name }} File=/dev/nvidia{{ i }}
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% else %}
+# Compute group '{{ compute_group }}' not found in inventory.
+# GPU auto-discovery skipped.
+{% endif %}
+{% elif slurm_gres is defined %}
+{# Manual definition mode: use the slurm_gres variable. #}
+{% for gres in slurm_gres %}
+NodeName={{ gres.node }} Name=gpu Type={{ gres.type }} File={{ gres.file }}
+{% endfor %}
+{% else %}
+# No GPU resources defined
+# Define GPU resources in inventory or host_vars
+# Example:
+# NodeName=gpu1 Name=gpu Type=nvidia_rtx_6000_ada_generation File=/dev/nvidia0
+{% endif %}

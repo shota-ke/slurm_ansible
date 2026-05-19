@@ -1,0 +1,38 @@
+---
+# Apptainer role - install the Apptainer/Singularity container runtime.
+
+- name: Install Apptainer dependencies
+  ansible.builtin.apt:
+    name:
+      - software-properties-common
+      - libglib2.0-dev
+      - squashfs-tools
+      - cryptsetup
+      - uidmap
+    state: present
+
+- name: Add Apptainer repository
+  ansible.builtin.apt_repository:
+    repo: "ppa:apptainer/ppa"
+    state: present
+  register: apptainer_repo
+
+- name: Update apt cache after adding Apptainer repo
+  ansible.builtin.apt:
+    update_cache: true
+  when: apptainer_repo.changed
+
+- name: Install Apptainer
+  ansible.builtin.apt:
+    name: apptainer
+    state: present
+
+- name: Verify Apptainer installation
+  ansible.builtin.command:
+    cmd: apptainer --version
+  register: apptainer_version
+  changed_when: false
+
+- name: Display Apptainer version
+  ansible.builtin.debug:
+    msg: "Apptainer version: {{ apptainer_version.stdout }}"

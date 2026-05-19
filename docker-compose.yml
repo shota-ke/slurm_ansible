@@ -1,0 +1,101 @@
+x-slurm-args: &slurm-args
+  SLURM_UID: ${SLURM_UID:-64120}
+  SLURM_GID: ${SLURM_GID:-64120}
+  MUNGE_UID: ${MUNGE_UID:-64121}
+  MUNGE_GID: ${MUNGE_GID:-64121}
+
+services:
+  controller:
+    build:
+      context: ./docker/control
+      dockerfile: Dockerfile
+      args:
+        <<: *slurm-args
+    container_name: controller
+    hostname: controller
+    volumes:
+      - ./ansible:/ansible:rw
+      - ./scripts:/ansible/scripts:rw
+      - ./reference:/ansible/reference:ro
+      - ./secrets/ssh_user:/root/.ssh:rw
+      - ./secrets:/ansible/secrets:ro
+    networks:
+      - ansible-net
+    depends_on:
+      - cpu1
+      - gpu1
+      - gpu2
+    stdin_open: true
+    tty: true
+    working_dir: /ansible
+    ports:
+      - "3000:3000"
+      - "9090:9090"
+
+  cpu1:
+    build:
+      context: ./docker/target
+      dockerfile: Dockerfile
+      args:
+        <<: *slurm-args
+    container_name: cpu1
+    hostname: cpu1
+    privileged: true
+    volumes:
+      - ./secrets/ssh_user:/tmp/ssh-keys:ro
+      - ./secrets/ssh_host/cpu1:/etc/ssh/host-keys:rw
+    tmpfs:
+      - /run
+      - /run/lock
+    networks:
+      - ansible-net
+    expose:
+      - "22"
+    stop_signal: SIGRTMIN+3
+
+  gpu1:
+    build:
+      context: ./docker/target
+      dockerfile: Dockerfile
+      args:
+        <<: *slurm-args
+    container_name: gpu1
+    hostname: gpu1
+    privileged: true
+    volumes:
+      - ./secrets/ssh_user:/tmp/ssh-keys:ro
+      - ./secrets/ssh_host/gpu1:/etc/ssh/host-keys:rw
+    tmpfs:
+      - /run
+      - /run/lock
+    networks:
+      - ansible-net
+    expose:
+      - "22"
+    stop_signal: SIGRTMIN+3
+
+  gpu2:
+    build:
+      context: ./docker/target
+      dockerfile: Dockerfile
+      args:
+        <<: *slurm-args
+    container_name: gpu2
+    hostname: gpu2
+    privileged: true
+    volumes:
+      - ./secrets/ssh_user:/tmp/ssh-keys:ro
+      - ./secrets/ssh_host/gpu2:/etc/ssh/host-keys:rw
+    tmpfs:
+      - /run
+      - /run/lock
+    networks:
+      - ansible-net
+    expose:
+      - "22"
+    stop_signal: SIGRTMIN+3
+
+
+networks:
+  ansible-net:
+    driver: bridge

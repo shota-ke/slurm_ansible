@@ -1,0 +1,33 @@
+---
+# Default variables for slurmdbd role
+
+slurmdbd_db_password: "{{ lookup('env', 'SLURMDBD_DB_PASSWORD') | default('change-me-in-production', true) }}"
+slurmdbd_db_name: "slurm_acct_db"
+slurmdbd_db_user: "slurm"
+slurmdbd_port: 6819
+slurmdbd_log_file: "/var/log/slurmdbd.log"
+
+slurm_account_name: "research"
+slurm_account_description: "Research group"
+slurm_account_organization: "Example organization"
+slurm_account_group: "{{ slurm_account_name }}"
+
+# QOS definitions
+# high: urgent jobs that can preempt low QOS jobs with REQUEUE.
+# medium: normal priority jobs that can preempt low QOS jobs with REQUEUE.
+# low: long-running jobs; use checkpointing because they may be requeued.
+slurm_qos_list:
+  - name: "high"
+    priority: 300
+    max_wall: "1-00:00:00"
+    preempt: "low"
+  - name: "medium"
+    priority: 200
+    max_wall: "2-00:00:00"
+    preempt: "low"
+  - name: "low"
+    priority: 100
+    max_wall: "UNLIMITED"
+    preempt_mode: "requeue"
+
+slurm_default_qos: "medium"

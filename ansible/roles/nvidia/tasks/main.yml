@@ -1,0 +1,129 @@
+---
+# NVIDIA role - install the NVIDIA driver and CUDA Toolkit.
+# Docker runs skip real GPU setup because it requires host GPU hardware.
+
+- name: Check if running in Docker (skip actual GPU setup)
+  ansible.builtin.set_fact:
+    is_docker: "{{ ansible_virtualization_type == 'docker' }}"
+
+- name: Install NVIDIA driver prerequisites
+  ansible.builtin.apt:
+    name:
+      - build-essential
+      - dkms
+      - linux-headers-generic
+    state: present
+  when: not is_docker
+
+- name: Add NVIDIA CUDA repository key
+  ansible.builtin.get_url:
+    url: https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+    dest: /tmp/cuda-keyring_1.1-1_all.deb
+    mode: '0644'
+  check_mode: false
+  when: not is_docker
+
+- name: Install CUDA keyring
+  ansible.builtin.apt:
+    deb: /tmp/cuda-keyring_1.1-1_all.deb
+    state: present
+  when: not is_docker
+
+- name: Update apt cache after adding CUDA repo
+  ansible.builtin.apt:
+    update_cache: true
+  when: not is_docker
+
+- name: Check if NVIDIA driver is already installed
+  ansible.builtin.command: nvidia-smi --query-gpu=driver_version --format=csv,noheader
+  register: nvidia_driver_check
+  ignore_errors: true
+  changed_when: false
+  when: not is_docker
+
+- name: Set facts for driver installation status
+  ansible.builtin.set_fact:
+    driver_needs_install: "{{ nvidia_driver_check.rc != 0 or nvidia_driver_version | string not in nvidia_driver_check.stdout }}"
+  when: not is_docker
+
+# Repair broken apt/dpkg state before installing drivers.
+- name: Pre-emptively fix any broken apt/dpkg states
+  ansible.builtin.command: apt-get --fix-broken install -y
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  changed_when: false
+  when: not is_docker and driver_needs_install
+
+# Remove EGL packages that can conflict with the target driver package.
+- name: Remove conflicting NVIDIA EGL packages
+  ansible.builtin.apt:
+    name:
+      - libnvidia-egl-gbm1
+      - libnvidia-egl-xcb1
+      - libnvidia-egl-xlib1
+    state: absent
+    purge: true
+    force: true
+  ignore_errors: true
+  when: not is_docker and driver_needs_install
+
+- name: Auto-remove old NVIDIA leftover packages
+  ansible.builtin.apt:
+    autoremove: true
+    purge: true
+  when: not is_docker and driver_needs_install
+
+# Force overwrites for known file conflicts between NVIDIA packages.
+- name: Install NVIDIA Driver (LTS Server)
+  ansible.builtin.apt:
+    name: "nvidia-driver-{{ nvidia_driver_version }}-server-open"
+    state: present
+    update_cache: true
+    dpkg_options: 'force-overwrite'
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: not is_docker and driver_needs_install
+
+- name: Install CUDA Toolkit
+  ansible.builtin.apt:
+    name: "cuda-toolkit-{{ cuda_version | default('12-6') }}"
+    state: present
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: not is_docker and driver_needs_install
+
+- name: Add CUDA to system PATH
+  ansible.builtin.lineinfile:
+    path: /etc/profile.d/cuda.sh
+    line: "{{ item }}"
+    create: true
+    mode: '0644'
+  loop:
+    - 'export LD_LIBRARY_PATH="/usr/local/cuda/lib64:$LD_LIBRARY_PATH"'
+
+- name: Check NVIDIA driver status (pre-reboot)
+  ansible.builtin.command: nvidia-smi
+  register: nvidia_smi_check
+  ignore_errors: true
+  changed_when: false
+  when: not is_docker
+
+- name: Reboot node to load NVIDIA drivers if needed
+  ansible.builtin.reboot:
+    msg: "Rebooting to load NVIDIA drivers"
+    connect_timeout: 5
+    reboot_timeout: 600
+    pre_reboot_delay: 0
+    post_reboot_delay: 30
+    test_command: uptime
+  when: not is_docker and nvidia_smi_check.rc != 0
+
+- name: Verify NVIDIA driver status (post-reboot)
+  ansible.builtin.command: nvidia-smi
+  changed_when: false
+  when: not is_docker
+
+- name: Display message for Docker environment
+  ansible.builtin.debug:
+    msg: "NVIDIA/CUDA installation skipped in Docker environment (no GPU hardware)"
+  when: is_docker

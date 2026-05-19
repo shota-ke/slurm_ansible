@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+# -*- mode: python -*-
+
+"""
+Show a compact Slurm node resource table.
+
+Example:
+
+$ sres
+┌───────────┬────┬─────────┬──────────────┬──────────────┬──────────────────────┐
+│      node │ ST │   CPU   │    memory    │     GPU0     │       CPU-JOBS       │
+├───────────┼────┼─────────┼──────────────┼──────────────┼──────────────────────┤
+│      gpu1 │ 🐄 │ 20 / 20 │ 256 / 256 GB │     free     │       CPU free       │
+└───────────┴────┴─────────┴──────────────┴──────────────┴──────────────────────┘
+"""
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from subprocess import check_output
+
+
+def main():
+    node_info: dict[str, DisplayProps] = {}
+
+    # Collect per-node CPU, memory, GPU, and state information from sinfo.
+    op1 = OutputParser(
+        command=[
+            "sinfo",
+            "--Format=NodeAddr:10,CPUsState,AllocMem:12,Memory,Gres:100,StateCompact",
+        ]
+    ).parse_lines()
+
+    for i in range(1, op1.max_line):
+        line = op1.lines[i]
+        if len(line) < 6:
+            continue
+
+        node = line[0]
+        cpus_state = line[1]
+        alloc_mem = int(line[2])
+        total_mem = int(line[3])
+        gres = line[4]
+        state = line[5]
+
+        # Count all GPU-like GRES entries, for example gpu:2 or gres/gpu:2.
+        gpu_num = 0
+        if gres != "(null)":
+            for item in gres.split(","):
+                item = item.strip()
+                if item.startswith("gpu") or "gpu" in item:
+                    try:
+                        gpu_num += int(item.split(":")[-1])
+                    except ValueError:
+                        pass
+
+        max_cpu = int(cpus_state.split("/")[-1])
+        used_cpu = int(cpus_state.split("/")[0])
+        used_mem_gb = alloc_mem // 1024
+        total_mem_gb = total_mem // 1024
+
+        node_info[node] = DisplayProps(
+            node=node,
+            state=state,
+            max_cpu=max_cpu,
+            used_cpu=used_cpu,
+            max_mem=total_mem_gb,
+            used_mem=used_mem_gb,
+            gpu_users=[],
+            gpu_num=gpu_num,
+            cpu_jobs=defaultdict(int),
+        )
+
+    # Collect running job information from squeue for both CPU and GPU jobs.
+    op2 = OutputParser(
+        command=[
+            "squeue",
+            "--array",
+            "--Format=username:15,statecompact:5,gres:30,nodelist:50,NumCPUs:5",
+        ]
+    ).parse_lines()
+
+    for i in range(1, op2.max_line):
+        line = op2.lines[i]
+        if len(line) < 5:
+            continue
+
+        user = line[0]
+        job_state = line[1]
+        gres = line[2]
+        nodelist = line[3]
+        try:
+            num_cpus_total = int(line[4])
+        except ValueError:
+            num_cpus_total = 0
+
+        # Only show resources for running jobs with allocated nodes.
+        if job_state != "R" or nodelist == "(null)":
+            continue
+
+        nodes = nodelist.split(",")
+
+        # Approximate CPU usage per node by evenly dividing total CPUs.
+        if num_cpus_total > 0 and nodes:
+            cpus_per_node = max(1, num_cpus_total // len(nodes))
+            for node in nodes:
+                if node in node_info:
+                    node_info[node].cpu_jobs[user] += cpus_per_node
+
+        if gres.startswith("gres/gpu") or gres.startswith("gpu"):
+            try:
+                used_gpu_num = int(gres.split(":")[-1])
+            except ValueError:
+                used_gpu_num = 1
+
+            for node in nodes:
+                if node not in node_info:
+                    continue
+                for _ in range(used_gpu_num):
+                    node_info[node].gpu_users.append(user)
+
+    Display(display_items=node_info.values()).show_table()
+
+
+@dataclass(order=True)
+class DisplayProps:
+    sort_index: str = field(init=False)
+    node: str
+    state: str
+    max_cpu: int
+    used_cpu: int
+    max_mem: int
+    used_mem: int
+    gpu_users: list[str]
+    gpu_num: int
+    cpu_jobs: dict[str, int]
+
+    def __post_init__(self):
+        self.sort_index = self.node
+
+
+class OutputParser:
+    def __init__(self, command):
+        self.command = command
+        self.res = check_output(command).decode("utf-8").rstrip("\n").split("\n")
+        self.current_line = 0
+        self.max_line = len(self.res)
+        self.lines: list[list[str]] = []
+
+    def _parse_line(self):
+        line = self.res[self.current_line].split()
+        self.lines.append(line)
+        self.current_line += 1
+        return self
+
+    def parse_lines(self):
+        for _ in range(self.max_line):
+            self._parse_line()
+        return self
+
+
+class Display:
+    BOLD = "\033[1m"
+    RED = "\033[31m"
+    CYAN = "\033[36m"
+    END = "\033[0m"
+    CPU_JOB_WIDTH = 22
+
+    def __init__(self, display_items: list[DisplayProps]):
+        self.display_items = sorted(display_items)
+        self.max_gpu_num = max([dp.gpu_num for dp in display_items] + [0])
+
+        self.top_line = (
+            "┌───────────┬────┬─────────┬──────────────┬"
+            + "──────────────┬" * self.max_gpu_num
+            + "──────────────────────┐"
+        )
+        self.middle_line = (
+            "├───────────┼────┼─────────┼──────────────┼"
+            + "──────────────┼" * self.max_gpu_num
+            + "──────────────────────┤"
+        )
+        self.bottom_line = (
+            "└───────────┴────┴─────────┴──────────────┴"
+            + "──────────────┴" * self.max_gpu_num
+            + "──────────────────────┘"
+        )
+
+        gpu_headers = "".join(
+            [f"     {self.BOLD}GPU{i:1d}{self.END}     │" for i in range(self.max_gpu_num)]
+        )
+
+        label = "CPU-JOBS"
+        clean_header = label.center(self.CPU_JOB_WIDTH)
+        colored_label = clean_header.replace(label, f"{self.BOLD}{label}{self.END}")
+
+        self.table_header = (
+            f"│      {self.BOLD}node{self.END} │ {self.BOLD}ST{self.END} │   {self.BOLD}CPU{self.END}   │"
+            f"    {self.BOLD}memory{self.END}    │"
+            + gpu_headers
+            + f"{colored_label}│"
+        )
+
+        gpu_part = " {:^s} │" * self.max_gpu_num
+        self.table_row = (
+            "│ {:>9.9s} │ {:>1s} │ {:>2d} / {:<2d} │ {:>3d} / {:<3d} GB │"
+            + gpu_part
+            + "{}│"
+        )
+
+        self.state_line = (
+            "state(ST): GPU/CPU idle, mixed, allocated, drain, down, unknown\n"
+            f"CPU-JOBS: user(ncpu), CPU-only jobs are shown in {self.CYAN}cyan{self.END}"
+        )
+
+    def show_table(self):
+        print(self.top_line)
+        print(self.table_header)
+        for row in self.display_items:
+            gpu_users = list(
+                map(
+                    lambda value: value.center(12),
+                    map(lambda value: value[:12], row.gpu_users),
+                )
+            )
+
+            if len(gpu_users) < row.gpu_num:
+                gpu_users += [self.RED + "    free    " + self.END] * (
+                    row.gpu_num - len(gpu_users)
+                )
+
+            if len(gpu_users) < self.max_gpu_num:
+                gpu_users += ["-" * 12] * (self.max_gpu_num - len(gpu_users))
+
+            cpu_jobs_raw = self._format_cpu_jobs(row.cpu_jobs)
+            cpu_jobs_str = self._colorize_cpu_jobs(cpu_jobs_raw, row.gpu_users)
+            state = (
+                self._state_to_emoji_gpu(row.state[:6])
+                if row.gpu_num > 0
+                else self._state_to_emoji_cpu(row.state[:6])
+            )
+
+            print(self.middle_line)
+            print(
+                self.table_row.format(
+                    row.node,
+                    state,
+                    row.max_cpu - row.used_cpu,
+                    row.max_cpu,
+                    row.max_mem - row.used_mem,
+                    row.max_mem,
+                    *gpu_users,
+                    cpu_jobs_str,
+                )
+            )
+        print(self.bottom_line)
+        print(self.state_line)
+
+    def _state_to_emoji_gpu(self, state: str) -> str:
+        if state.startswith("idle"):
+            return "🐄"
+        if state.startswith("mix"):
+            return "🍖"
+        if state.startswith("down"):
+            return "💀"
+        if state.startswith("drain"):
+            return "🚧"
+        if state.startswith("alloc"):
+            return "🍴"
+        return "❓"
+
+    def _state_to_emoji_cpu(self, state: str) -> str:
+        if state.startswith("idle"):
+            return "🐟"
+        if state.startswith("mix"):
+            return "🍣"
+        if state.startswith("down"):
+            return "💀"
+        if state.startswith("drain"):
+            return "🚧"
+        if state.startswith("alloc"):
+            return "🍴"
+        return "❓"
+
+    def _format_cpu_jobs(self, cpu_jobs: dict[str, int]) -> str:
+        if not cpu_jobs:
+            return "CPU free".center(self.CPU_JOB_WIDTH)
+
+        items = sorted(cpu_jobs.items(), key=lambda kv: kv[1], reverse=True)
+
+        if len(items) == 1:
+            parts = [f"{items[0][0]}({items[0][1]})"]
+        elif len(items) == 2:
+            parts = [f"{user}({cpus})" for user, cpus in items[:2]]
+        else:
+            others = len(items) - 2
+            parts = [f"{user}({cpus})" for user, cpus in items[:2]]
+            parts.append(f"+{others}")
+
+        text = ", ".join(parts)
+        if len(text) > self.CPU_JOB_WIDTH:
+            text = text[: self.CPU_JOB_WIDTH]
+
+        return text.center(self.CPU_JOB_WIDTH)
+
+    def _colorize_cpu_jobs(self, raw: str, gpu_users: list[str]) -> str:
+        stripped = raw.strip()
+
+        if stripped == "CPU free":
+            return f"{self.RED}{raw}{self.END}"
+
+        colored_parts = []
+        for part in stripped.split(", "):
+            user = part.split("(")[0]
+            if user not in gpu_users:
+                colored_parts.append(f"{self.CYAN}{part}{self.END}")
+            else:
+                colored_parts.append(part)
+
+        colored_text = ", ".join(colored_parts)
+
+        visible_len = len(stripped)
+        left_pad = (self.CPU_JOB_WIDTH - visible_len) // 2
+        right_pad = self.CPU_JOB_WIDTH - visible_len - left_pad
+
+        return (" " * left_pad) + colored_text + (" " * right_pad)
+
+
+if __name__ == "__main__":
+    main()

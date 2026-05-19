@@ -1,0 +1,31 @@
+---
+# Default variables for slurm role
+
+slurm_version: "24.11.6"
+slurm_cluster_name: "example-cluster"
+slurm_controller_host: "controller"
+slurm_uid: 64120
+slurm_gid: 64120
+slurm_start_services: true
+slurm_use_directory_users: false
+
+# Service enablement (Override in inventory/hosts.yml)
+slurm_enable_slurmd: true
+slurm_enable_slurmctld: false
+slurm_enable_accounting: true
+
+# cgroup settings
+slurm_cgroup_plugin: "cgroup/v2"
+
+# Auto-discovery settings
+slurm_auto_discover: true
+slurm_compute_group: "gpu_servers"
+
+# Accounting settings (SlurmDBD)
+slurmdbd_port: 6819
+
+# Priority settings
+slurm_priority_type: "priority/multifactor"
+slurm_priority_weight_qos: 100000
+slurm_priority_weight_age: 1000
+slurm_priority_max_age: "7-0"

@@ -1,0 +1,105 @@
+---
+# gather_node_info.yml - collect node hardware information.
+#
+# This runs on each compute node and gathers:
+# - slurmd -C: CPU, memory, socket, and thread topology
+# - nvidia-smi: GPU model and count when present
+
+- name: Check if slurmd is installed
+  ansible.builtin.stat:
+    path: /usr/local/sbin/slurmd
+  register: slurmd_binary
+
+- name: Gather node hardware info via slurmd -C
+  ansible.builtin.shell: /usr/local/sbin/slurmd -C 2>/dev/null | head -1
+  register: slurmd_c_output
+  changed_when: false
+  when: slurmd_binary.stat.exists
+
+- name: Parse slurmd -C output
+  ansible.builtin.set_fact:
+    slurm_node_cpus: "{{ slurmd_c_output.stdout | regex_search('CPUs=(\\d+)', '\\1') | first | default('1') }}"
+    slurm_node_boards: "{{ slurmd_c_output.stdout | regex_search('Boards=(\\d+)', '\\1') | first | default('1') }}"
+    slurm_node_sockets: "{{ slurmd_c_output.stdout | regex_search('SocketsPerBoard=(\\d+)', '\\1') | first | default('1') }}"
+    slurm_node_cores: "{{ slurmd_c_output.stdout | regex_search('CoresPerSocket=(\\d+)', '\\1') | first | default('1') }}"
+    slurm_node_threads: "{{ slurmd_c_output.stdout | regex_search('ThreadsPerCore=(\\d+)', '\\1') | first | default('1') }}"
+    slurm_node_memory: "{{ slurmd_c_output.stdout | regex_search('RealMemory=(\\d+)', '\\1') | first | default('1024') }}"
+  when: slurmd_binary.stat.exists and slurmd_c_output.stdout | length > 0
+
+- name: Check if nvidia-smi is available
+  ansible.builtin.command: which nvidia-smi
+  register: nvidia_smi_check
+  changed_when: false
+  failed_when: false
+
+- name: Gather GPU info via nvidia-smi
+  ansible.builtin.shell: nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null
+  register: nvidia_gpu_output
+  changed_when: false
+  when: nvidia_smi_check.rc == 0
+
+- name: Count GPU devices
+  ansible.builtin.shell: ls -1 /dev/nvidia[0-9]* 2>/dev/null | wc -l
+  register: nvidia_device_count
+  changed_when: false
+  when: nvidia_smi_check.rc == 0
+
+- name: Parse GPU info
+  ansible.builtin.set_fact:
+    slurm_node_has_gpu: true
+    slurm_node_gpu_name: "{{ nvidia_gpu_output.stdout_lines[0] | lower | replace(' ', '_') }}"
+    slurm_node_gpu_count: "{{ nvidia_device_count.stdout | int }}"
+  when: nvidia_smi_check.rc == 0 and nvidia_gpu_output.stdout | length > 0
+
+- name: Set no GPU fact
+  ansible.builtin.set_fact:
+    slurm_node_has_gpu: false
+    slurm_node_gpu_name: ""
+    slurm_node_gpu_count: 0
+  when: nvidia_smi_check.rc != 0 or nvidia_gpu_output.stdout | default('') | length == 0
+
+- name: Build node info dictionary
+  ansible.builtin.set_fact:
+    slurm_discovered_node:
+      name: "{{ inventory_hostname }}"
+      cpus: "{{ slurm_node_cpus | default('1') }}"
+      boards: "{{ slurm_node_boards | default('1') }}"
+      sockets_per_board: "{{ slurm_node_sockets | default('1') }}"
+      cores_per_socket: "{{ slurm_node_cores | default('1') }}"
+      threads_per_core: "{{ slurm_node_threads | default('1') }}"
+      memory: "{{ slurm_node_memory | default('1024') }}"
+      has_gpu: "{{ slurm_node_has_gpu }}"
+      gpu_name: "{{ slurm_node_gpu_name | default('') }}"
+      gpu_count: "{{ slurm_node_gpu_count | default(0) }}"
+  when: slurmd_binary.stat.exists
+
+- name: Display discovered node info
+  ansible.builtin.debug:
+    var: slurm_discovered_node
+  when: slurm_discovered_node is defined
+
+- name: Ensure local discovery cache directory exists
+  ansible.builtin.file:
+    path: "{{ inventory_dir }}/{{ slurm_discovery_cache_dir | default((slurm_docker_mode | default(false) | bool) | ternary('host_vars_docker', 'host_vars')) }}"
+    state: directory
+    mode: '0755'
+  delegate_to: localhost
+
+- name: Save discovered node info locally to prevent data loss on partial runs
+  ansible.builtin.copy:
+    content: |
+      slurm_discovered_node:
+        name: "{{ slurm_discovered_node.name }}"
+        cpus: "{{ slurm_discovered_node.cpus }}"
+        boards: "{{ slurm_discovered_node.boards }}"
+        sockets_per_board: "{{ slurm_discovered_node.sockets_per_board }}"
+        cores_per_socket: "{{ slurm_discovered_node.cores_per_socket }}"
+        threads_per_core: "{{ slurm_discovered_node.threads_per_core }}"
+        memory: "{{ slurm_discovered_node.memory }}"
+        has_gpu: {{ slurm_discovered_node.has_gpu | lower }}
+        gpu_name: "{{ slurm_discovered_node.gpu_name }}"
+        gpu_count: "{{ slurm_discovered_node.gpu_count }}"
+    dest: "{{ inventory_dir }}/{{ slurm_discovery_cache_dir | default((slurm_docker_mode | default(false) | bool) | ternary('host_vars_docker', 'host_vars')) }}/{{ inventory_hostname }}.yml"
+    mode: '0644'
+  delegate_to: localhost
+  when: slurm_discovered_node is defined

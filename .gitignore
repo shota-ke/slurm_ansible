@@ -1,0 +1,20 @@
+.DS_Store
+*.log
+.env
+.env.local
+
+# Generated development and production secrets.
+secrets/**
+!secrets/
+!secrets/README.md
+!secrets/.gitkeep
+
+# Munge key is copied here by task internal:init-keys.
+ansible/roles/munge/files/*
+!ansible/roles/munge/files/.gitkeep
+
+# Hardware discovery caches are environment-specific.
+ansible/inventory/host_vars/*.yml
+ansible/inventory/host_vars_docker/*.yml
+
+ansible/logs/

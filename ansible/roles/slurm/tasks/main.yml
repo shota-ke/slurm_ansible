@@ -1,0 +1,339 @@
+---
+# Slurm role - install and configure the Slurm workload manager.
+
+# Remove the local Slurm identity only when a directory service is authoritative.
+
+- name: Check if slurm user/group are local
+  ansible.builtin.shell: |
+    if grep -q '^slurm:' /etc/passwd; then echo "slurm_user"; fi
+    if grep -q '^slurm:' /etc/group; then echo "slurm_group"; fi
+  register: slurm_local_check
+  changed_when: false
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+
+- name: Remove local slurm user (LDAP will provide it)
+  ansible.builtin.user:
+    name: slurm
+    state: absent
+    remove: true
+  register: slurm_user_remove
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+    - "'slurm_user' in slurm_local_check.stdout | default('')"
+
+- name: Remove local slurm group (LDAP will provide it)
+  ansible.builtin.group:
+    name: slurm
+    state: absent
+  register: slurm_group_remove
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+    - "'slurm_group' in slurm_local_check.stdout | default('')"
+
+- name: Clear SSSD/NSCD cache after removing local user
+  ansible.builtin.shell: sss_cache -u slurm -g slurm 2>/dev/null || systemctl restart sssd 2>/dev/null || true
+  changed_when: true
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+    - (slurm_user_remove.changed | default(false)) or (slurm_group_remove.changed | default(false))
+
+- name: Wait for slurm user to be available via directory service (LDAP)
+  ansible.builtin.shell: getent passwd slurm
+  register: slurm_ldap_check
+  retries: 10
+  delay: 2
+  until: slurm_ldap_check.rc == 0
+  changed_when: false
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+
+- name: Verify slurm UID matches expected value
+  ansible.builtin.shell: id -u slurm
+  register: slurm_uid_check
+  changed_when: false
+  failed_when: slurm_uid_check.rc != 0 or (slurm_uid_check.stdout | default('0') | int != slurm_uid)
+  when: ansible_virtualization_type != 'docker'
+
+- name: Verify slurm GID matches expected value
+  ansible.builtin.shell: id -g slurm
+  register: slurm_gid_check
+  changed_when: false
+  failed_when: slurm_gid_check.rc != 0 or (slurm_gid_check.stdout | default('0') | int != slurm_gid)
+  when: ansible_virtualization_type != 'docker'
+
+- name: Display slurm user info
+  ansible.builtin.debug:
+    msg: "slurm user: uid={{ slurm_uid_check.stdout | default('N/A') }}, gid={{ slurm_gid_check.stdout | default('N/A') }}"
+  when: ansible_virtualization_type != 'docker'
+
+
+- name: Check if SLURM is already installed with required plugins
+  ansible.builtin.stat:
+    path: /usr/local/lib/slurm/cgroup_v2.so
+  register: slurm_installed
+
+- name: SLURM Installation Block
+  when: not slurm_installed.stat.exists
+  block:
+    - name: Install SLURM build dependencies
+      ansible.builtin.apt:
+        name:
+          - build-essential
+          - fakeroot
+          - devscripts
+          - equivs
+          - libhwloc-dev
+          - libbpf-dev
+          - libdbus-1-dev
+          - libcgroup-dev
+          - libpam0g-dev
+          - libmariadb-dev
+        state: present
+
+    - name: Create SLURM build directory
+      ansible.builtin.file:
+        path: /usr/local/src/slurm_build
+        state: directory
+        mode: '0755'
+      check_mode: false
+
+    - name: Download SLURM source
+      ansible.builtin.get_url:
+        url: "https://download.schedmd.com/slurm/slurm-{{ slurm_version }}.tar.bz2"
+        dest: "/usr/local/src/slurm_build/slurm-{{ slurm_version }}.tar.bz2"
+        mode: '0644'
+        timeout: 300
+      retries: 3
+      delay: 5
+      check_mode: false
+
+    - name: Extract SLURM source
+      ansible.builtin.unarchive:
+        src: "/usr/local/src/slurm_build/slurm-{{ slurm_version }}.tar.bz2"
+        dest: /usr/local/src/slurm_build/
+        remote_src: true
+        creates: "/usr/local/src/slurm_build/slurm-{{ slurm_version }}"
+
+    - name: Configure SLURM
+      ansible.builtin.command:
+        cmd: ./configure
+        chdir: "/usr/local/src/slurm_build/slurm-{{ slurm_version }}"
+        creates: "/usr/local/src/slurm_build/slurm-{{ slurm_version }}/Makefile"
+
+    - name: Build SLURM
+      community.general.make:
+        chdir: "/usr/local/src/slurm_build/slurm-{{ slurm_version }}"
+        jobs: "{{ ansible_processor_vcpus | default(4) }}"
+
+    - name: Install SLURM
+      community.general.make:
+        chdir: "/usr/local/src/slurm_build/slurm-{{ slurm_version }}"
+        target: install
+
+    - name: Run ldconfig
+      ansible.builtin.command:
+        cmd: ldconfig -n /usr/local/lib
+      changed_when: false
+
+- name: Copy SLURM systemd service files
+  ansible.builtin.copy:
+    src: "/usr/local/src/slurm_build/slurm-{{ slurm_version }}/etc/{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    remote_src: true
+    mode: '0644'
+  loop:
+    - slurmd.service
+    - slurmctld.service
+    - slurmdbd.service
+  notify: Reload systemd
+  when: ansible_virtualization_type != 'docker'
+
+# Discover node resources with slurmd -C and nvidia-smi.
+# A minimal temporary slurm.conf lets slurmd report E-cores correctly on first run.
+- name: Ensure /usr/local/etc exists for temporary slurm.conf
+  ansible.builtin.file:
+    path: /usr/local/etc
+    state: directory
+    mode: '0755'
+  when: slurm_auto_discover | default(true)
+
+- name: Deploy temporary slurm.conf for allow_ecores detection
+  ansible.builtin.copy:
+    dest: /usr/local/etc/slurm.conf
+    content: |
+      ClusterName={{ slurm_cluster_name | default('cluster') }}
+      SlurmctldHost=localhost
+      SlurmdParameters=allow_ecores
+    mode: '0644'
+    force: false # Preserve a real existing config for idempotency.
+  when: slurm_auto_discover | default(true)
+
+- name: Gather node hardware information
+  ansible.builtin.include_tasks: gather_node_info.yml
+  when: slurm_auto_discover | default(true)
+
+- name: Create SLURM directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: slurm
+    group: slurm
+    mode: '0755'
+  loop:
+    - /var/spool/slurmd
+    - /var/spool/slurmctld
+
+- name: Ensure SLURM log files exist with correct ownership
+  ansible.builtin.copy:
+    dest: "{{ item }}"
+    content: ""
+    force: false
+    owner: slurm
+    group: slurm
+    mode: '0644'
+  loop:
+    - /var/log/slurmd.log
+    - /var/log/slurmctld.log
+
+- name: Deploy slurm.conf
+  ansible.builtin.template:
+    src: slurm.conf.j2
+    dest: /usr/local/etc/slurm.conf
+    owner: slurm
+    group: slurm
+    mode: '0644'
+  notify:
+    - Restart slurmd
+    - Restart slurmctld
+
+- name: Deploy cgroup.conf
+  ansible.builtin.template:
+    src: cgroup.conf.j2
+    dest: /usr/local/etc/cgroup.conf
+    owner: slurm
+    group: slurm
+    mode: '0644'
+  notify: Restart slurmd
+
+- name: Deploy gres.conf
+  ansible.builtin.template:
+    src: gres.conf.j2
+    dest: /usr/local/etc/gres.conf
+    owner: slurm
+    group: slurm
+    mode: '0644'
+  notify: Restart slurmd
+
+
+
+- name: Enable and start slurmd (systemd)
+  ansible.builtin.service:
+    name: slurmd
+    state: started
+    enabled: true
+  when: 
+    - ansible_virtualization_type != 'docker'
+    - slurm_enable_slurmd | bool
+    - slurm_start_services | bool
+
+- name: Enable and start slurmctld (systemd)
+  ansible.builtin.service:
+    name: slurmctld
+    state: started
+    enabled: true
+  when: 
+    - ansible_virtualization_type != 'docker'
+    - slurm_enable_slurmctld | bool
+    - slurm_start_services | bool
+
+- name: Disable and stop slurmd (if disabled)
+  ansible.builtin.service:
+    name: slurmd
+    state: stopped
+    enabled: false
+  when: 
+    - ansible_virtualization_type != 'docker'
+    - not (slurm_enable_slurmd | bool)
+
+- name: Disable and stop slurmctld (if disabled)
+  ansible.builtin.service:
+    name: slurmctld
+    state: stopped
+    enabled: false
+  when: 
+    - ansible_virtualization_type != 'docker'
+    - not (slurm_enable_slurmctld | bool)
+
+- name: Check if slurmd is already running (Docker environment)
+  ansible.builtin.command: pgrep slurmd
+  register: docker_slurmd_running
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_virtualization_type == 'docker'
+    - slurm_enable_slurmd | bool
+    - slurm_start_services | bool
+
+- name: Start slurmd manually (Docker environment)
+  ansible.builtin.shell: |
+    /usr/local/sbin/slurmd -D &
+  async: 10
+  poll: 0
+  when: 
+    - ansible_virtualization_type == 'docker'
+    - slurm_enable_slurmd | bool
+    - slurm_start_services | bool
+    - docker_slurmd_running.rc != 0
+
+- name: Check if slurmctld is already running (Docker environment)
+  ansible.builtin.command: pgrep slurmctld
+  register: docker_slurmctld_running
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_virtualization_type == 'docker'
+    - slurm_enable_slurmctld | bool
+    - slurm_start_services | bool
+
+- name: Start slurmctld manually (Docker environment)
+  ansible.builtin.shell: |
+    /usr/local/sbin/slurmctld -D &
+  async: 10
+  poll: 0
+  when: 
+    - ansible_virtualization_type == 'docker'
+    - slurm_enable_slurmctld | bool
+    - slurm_start_services | bool
+    - docker_slurmctld_running.rc != 0
+
+- name: Verify slurmd is running
+  ansible.builtin.shell: pgrep -a slurmd
+  register: slurmd_check
+  changed_when: false
+  failed_when: slurmd_check.rc != 0
+  ignore_errors: true
+  when: 
+    - slurm_enable_slurmd | bool
+    - slurm_start_services | bool
+
+- name: Verify slurmctld is running
+  ansible.builtin.shell: pgrep -a slurmctld
+  register: slurmctld_check
+  changed_when: false
+  failed_when: slurmctld_check.rc != 0
+  ignore_errors: true
+  when: 
+    - slurm_enable_slurmctld | bool
+    - slurm_start_services | bool
+
+- name: Add SLURM paths to global profile
+  ansible.builtin.copy:
+    dest: /etc/profile.d/slurm.sh
+    content: 'export PATH="/usr/local/sbin:/usr/local/bin:$PATH"'
+    mode: '0644'

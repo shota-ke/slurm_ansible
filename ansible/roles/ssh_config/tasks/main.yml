@@ -1,0 +1,95 @@
+---
+# SSH config role - security settings.
+
+- name: Backup original sshd_config
+  ansible.builtin.copy:
+    src: /etc/ssh/sshd_config
+    dest: /etc/ssh/sshd_config.backup
+    remote_src: true
+    force: false
+  ignore_errors: true
+
+- name: Configure SSH basic security settings
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    state: present
+  loop:
+    - { regexp: '^#?PermitRootLogin', line: 'PermitRootLogin no' }
+    - { regexp: '^#?PubkeyAuthentication', line: 'PubkeyAuthentication yes' }
+    - { regexp: '^#?PasswordAuthentication', line: 'PasswordAuthentication no' }
+    - { regexp: '^#?KbdInteractiveAuthentication', line: 'KbdInteractiveAuthentication no' }
+    - { regexp: '^#?X11Forwarding', line: 'X11Forwarding yes' }
+    - { regexp: '^#?UsePAM', line: 'UsePAM yes' }
+  notify: Restart sshd
+
+- name: Configure AuthorizedKeysCommand for SSSD
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    state: present
+  loop:
+    - { regexp: '^#?AuthorizedKeysCommand\s', line: 'AuthorizedKeysCommand {{ ssh_authorized_keys_command }}' }
+    - { regexp: '^#?AuthorizedKeysCommandUser', line: 'AuthorizedKeysCommandUser {{ ssh_authorized_keys_command_user }}' }
+  notify: Restart sshd
+
+- name: Configure AllowGroups
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^AllowGroups'
+    line: 'AllowGroups {{ ssh_allowed_groups | join(" ") }}'
+    state: present
+  notify: Restart sshd
+
+- name: Remove AllowUsers if present (AllowGroups handles access control)
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^AllowUsers'
+    state: absent
+  notify: Restart sshd
+
+- name: Remove cloud-init sshd_config override if present
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d/50-cloud-init.conf
+    state: absent
+  notify: Restart sshd
+
+- name: Remove legacy Match block for this host (specific marker)
+  ansible.builtin.blockinfile:
+    path: /etc/ssh/sshd_config
+    marker: "# {mark} ANSIBLE MANAGED BLOCK - {{ inventory_hostname }}"
+    state: absent
+  notify: Restart sshd
+
+- name: Remove legacy Match block for this host (default marker)
+  ansible.builtin.blockinfile:
+    path: /etc/ssh/sshd_config
+    marker: "# {mark} ANSIBLE MANAGED BLOCK"
+    state: absent
+  notify: Restart sshd
+
+- name: Add Match block for password authentication via sshd_config.d
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/60-ansible-match-{{ inventory_hostname }}.conf
+    content: |
+      Match User {{ inventory_hostname }} Address {{ ssh_password_auth_networks | join(',') }}
+              PasswordAuthentication yes
+      Match All
+    mode: '0644'
+    owner: root
+    group: root
+  notify: Restart sshd
+  when: ssh_password_auth_networks | length > 0
+
+- name: Remove password authentication Match block when disabled
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d/60-ansible-match-{{ inventory_hostname }}.conf
+    state: absent
+  notify: Restart sshd
+  when: ssh_password_auth_networks | length == 0
+
+- name: Validate sshd_config
+  ansible.builtin.command: sshd -t
+  changed_when: false

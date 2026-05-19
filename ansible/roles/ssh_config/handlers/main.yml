@@ -1,0 +1,15 @@
+---
+# SSH Config Role Handlers
+
+- name: Restart sshd
+  ansible.builtin.service:
+    name: "{{ ssh_service_name }}"
+    state: restarted
+  when: ansible_virtualization_type != 'docker'
+
+- name: Restart sshd
+  ansible.builtin.shell: |
+    pkill -HUP sshd || true
+  when: ansible_virtualization_type == 'docker'
+  ignore_errors: true
+

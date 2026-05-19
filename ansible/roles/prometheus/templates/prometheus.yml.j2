@@ -1,0 +1,41 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: 'node_exporter'
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: '([^:]+)(:[0-9]+)?'
+        replacement: '${1}'
+        target_label: instance
+    static_configs:
+      - targets:
+{% for host in groups['all'] %}
+        - '{{ host }}:9100'
+{% endfor %}
+
+{% set dcgm = namespace(has_targets=false) %}
+{% for host in groups['gpu_servers'] | default([]) %}
+{% set discovered = hostvars[host].slurm_discovered_node | default({}) %}
+{% if discovered.has_gpu | default(false) | bool and discovered.gpu_count | default(0) | int > 0 %}
+{% set dcgm.has_targets = true %}
+{% endif %}
+{% endfor %}
+{% if dcgm.has_targets %}
+
+  - job_name: 'dcgm_exporter'
+    scrape_interval: 15s
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: '([^:]+)(:[0-9]+)?'
+        replacement: '${1}'
+        target_label: instance
+    static_configs:
+      - targets:
+{% for host in groups['gpu_servers'] | default([]) %}
+{% set discovered = hostvars[host].slurm_discovered_node | default({}) %}
+{% if discovered.has_gpu | default(false) | bool and discovered.gpu_count | default(0) | int > 0 %}
+        - '{{ host }}:9400'
+{% endif %}
+{% endfor %}
+{% endif %}

@@ -1,0 +1,8 @@
+---
+# Default variables for nvidia role
+
+# CUDA version (format: "12-6" for CUDA 12.6)
+cuda_version: "12-6"
+
+# NVIDIA driver version
+nvidia_driver_version: "580"

@@ -1,0 +1,4 @@
+---
+- name: Restart node_exporter
+  ansible.builtin.shell: supervisorctl restart node_exporter
+

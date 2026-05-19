@@ -1,0 +1,37 @@
+---
+# SLURM Role Handlers
+
+- name: Restart slurmd
+  ansible.builtin.service:
+    name: slurmd
+    state: restarted
+  when: 
+    - ansible_virtualization_type != 'docker'
+    - slurm_enable_slurmd | bool
+    - slurm_start_services | bool
+
+- name: Restart slurmd
+  ansible.builtin.shell: |
+    pkill slurmd || true
+    /usr/local/sbin/slurmd -D &
+  async: 10
+  poll: 0
+  when: 
+    - ansible_virtualization_type == 'docker'
+    - slurm_enable_slurmd | bool
+    - slurm_start_services | bool
+
+- name: Restart slurmctld
+  ansible.builtin.service:
+    name: slurmctld
+    state: restarted
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_enable_slurmctld | bool
+    - slurm_start_services | bool
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: ansible_virtualization_type != 'docker'
+

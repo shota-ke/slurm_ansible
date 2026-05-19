@@ -1,0 +1,102 @@
+---
+- name: Check if prometheus is already installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/prometheus
+  register: prometheus_bin
+
+- name: Create prometheus group
+  ansible.builtin.group:
+    name: prometheus
+    system: true
+    state: present
+
+- name: Create prometheus user
+  ansible.builtin.user:
+    name: prometheus
+    group: prometheus
+    shell: /bin/false
+    system: true
+
+- name: Download Prometheus
+  ansible.builtin.unarchive:
+    src: "https://github.com/prometheus/prometheus/releases/download/v2.54.1/prometheus-2.54.1.linux-{{ 'amd64' if ansible_architecture == 'x86_64' else 'arm64' }}.tar.gz"
+    dest: /tmp/
+    remote_src: true
+  when: not prometheus_bin.stat.exists
+
+- name: Install Prometheus binary
+  ansible.builtin.copy:
+    src: "/tmp/prometheus-2.54.1.linux-{{ 'amd64' if ansible_architecture == 'x86_64' else 'arm64' }}/prometheus"
+    dest: /usr/local/bin/prometheus
+    owner: prometheus
+    group: prometheus
+    mode: '0755'
+    remote_src: true
+  when: not prometheus_bin.stat.exists
+
+- name: Create prometheus config directory
+  ansible.builtin.file:
+    path: /etc/prometheus
+    state: directory
+    owner: prometheus
+    group: prometheus
+    mode: '0755'
+
+- name: Create prometheus data directory
+  ansible.builtin.file:
+    path: /var/lib/prometheus
+    state: directory
+    owner: prometheus
+    group: prometheus
+    mode: '0755'
+
+- name: Ensure Prometheus log directory exists
+  ansible.builtin.file:
+    path: /var/log/prometheus
+    state: directory
+    owner: prometheus
+    group: prometheus
+    mode: '0755'
+
+- name: Configure Prometheus
+  ansible.builtin.template:
+    src: prometheus.yml.j2
+    dest: /etc/prometheus/prometheus.yml
+    owner: prometheus
+    group: prometheus
+  notify: Restart prometheus
+
+- name: Install supervisor
+  ansible.builtin.apt:
+    name: supervisor
+    state: present
+    update_cache: yes
+    cache_valid_time: 3600
+
+- name: Ensure supervisor is running
+  ansible.builtin.service:
+    name: supervisor
+    state: started
+  ignore_errors: true
+
+- name: Create supervisor config for Prometheus
+  ansible.builtin.copy:
+    dest: /etc/supervisor/conf.d/prometheus.conf
+    content: |
+      [program:prometheus]
+      command=/usr/local/bin/prometheus --config.file /etc/prometheus/prometheus.yml --storage.tsdb.path /var/lib/prometheus/ --web.console.templates=/etc/prometheus/consoles --web.console.libraries=/etc/prometheus/console_libraries
+      user=prometheus
+      autostart=true
+      autorestart=true
+      stderr_logfile=/var/log/prometheus/err.log
+      stdout_logfile=/var/log/prometheus/out.log
+      startretries=3
+      startsecs=10
+  register: prom_super_conf
+  notify: Restart prometheus
+
+- name: Update supervisor
+  ansible.builtin.shell: supervisorctl reread && supervisorctl update
+  when: prom_super_conf.changed
+  changed_when: true
+

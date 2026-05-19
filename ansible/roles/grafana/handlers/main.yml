@@ -1,0 +1,41 @@
+---
+- name: Restart grafana via supervisor (docker mode)
+  ansible.builtin.shell: |
+    supervisorctl restart grafana || true
+
+    i=0
+    while [ "$i" -lt 30 ]; do
+      status="$(supervisorctl status grafana 2>/dev/null || true)"
+      echo "$status"
+
+      if echo "$status" | grep -q "RUNNING"; then
+        exit 0
+      fi
+
+      i=$((i + 1))
+      sleep 2
+    done
+
+    echo "grafana did not reach RUNNING state within timeout" >&2
+    supervisorctl status grafana || true
+    test -f /var/log/grafana/err.log && tail -n 50 /var/log/grafana/err.log || true
+    exit 1
+  changed_when: true
+  listen: Restart grafana
+  when: slurm_docker_mode | default(false) | bool
+
+- name: Restart grafana via service (non-docker mode)
+  ansible.builtin.service:
+    name: grafana-server
+    state: restarted
+    enabled: true
+  listen: Restart grafana
+  when: not (slurm_docker_mode | default(false) | bool)
+
+- name: Wait for Grafana port after service restart (non-docker mode)
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 3000
+    timeout: 60
+  listen: Restart grafana
+  when: not (slurm_docker_mode | default(false) | bool)

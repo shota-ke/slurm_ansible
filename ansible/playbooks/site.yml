@@ -1,0 +1,123 @@
+---
+# Slurm GPU/CPU cluster setup playbook.
+# 
+# Usage:
+#   ansible-playbook playbooks/site.yml
+#   ansible-playbook playbooks/site.yml --check
+#   ansible-playbook playbooks/site.yml --tags "common,ssh"
+
+# Verify sudo on the control node before touching the whole cluster.
+- name: Pre-check - Verify sudo access on control server
+  hosts: control_servers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  # Invalidate cached sudo credentials before testing access.
+  vars:
+    ansible_become_flags: "-k -H -S -n"
+
+  tasks:
+    - name: Invalidate sudo cache and test sudo access
+      ansible.builtin.command: whoami
+      register: sudo_check
+      changed_when: false
+      tags: [always]
+
+    - name: Confirm sudo returns root
+      ansible.builtin.assert:
+        that: sudo_check.stdout == 'root'
+        fail_msg: |
+          [ABORT] Missing sudo password ({{ inventory_hostname }}).
+      tags: [always]
+
+    - name: Sudo verification passed
+      ansible.builtin.debug:
+        msg: "Success sudo verification ({{ inventory_hostname }})"
+      tags: [always]
+
+
+- name: Server Setup
+  hosts: gpu_servers,cpu_servers
+  become: true
+
+  pre_tasks:
+    - name: Gather facts
+      ansible.builtin.setup:
+        gather_subset:
+          - "!all"
+          - "!min"
+          - distribution
+          - hardware
+
+    - name: Display target information
+      ansible.builtin.debug:
+        msg: |
+          Target: {{ inventory_hostname }}
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Architecture: {{ ansible_architecture }}
+
+  roles:
+    - role: common
+      tags: [common]
+
+    - role: ssh_config
+      tags: [ssh]
+
+    - role: nvidia
+      tags: [nvidia, cuda]
+      # Skip Docker and apply only to GPU servers.
+      when: 
+        - ansible_virtualization_type != 'docker'
+        - inventory_hostname in groups['gpu_servers']
+
+    - role: munge
+      tags: [munge, slurm]
+
+    - role: slurm
+      tags: [slurm]
+
+    - role: dcgm_exporter
+      tags: [monitoring, dcgm, gpu]
+
+
+    - role: apptainer
+      tags: [apptainer, singularity]
+
+    - role: node_exporter
+      tags: [monitoring, node_exporter]
+
+- name: Control Node Setup
+  hosts: control_servers
+  become: true
+  roles:
+    - role: common
+      tags: [common]
+
+    - role: munge
+      tags: [munge, slurm]
+
+    - role: slurm
+      tags: [slurm]
+      vars:
+        slurm_enable_slurmd: false
+        slurm_enable_slurmctld: true
+
+    - role: node_exporter
+      tags: [monitoring, node_exporter]
+
+    - role: slurmdbd
+      tags: [slurm, slurmdbd, accounting]
+
+    - role: prometheus
+      tags: [monitoring, prometheus]
+    
+    - role: grafana
+      tags: [monitoring, grafana]
+
+    - role: apptainer
+      tags: [apptainer, singularity]
+
+  post_tasks:
+    - name: Setup complete
+      ansible.builtin.debug:
+        msg: "Control Node setup completed for {{ inventory_hostname }}"

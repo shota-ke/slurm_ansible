@@ -1,0 +1,181 @@
+---
+# Munge role - install and configure Munge authentication for Slurm.
+#
+# Main steps:
+#   1. apt install munge libmunge-dev
+#   2. Copy munge.key from the controller
+#   3. Set strict ownership and permissions
+#   4. Start the service
+
+- name: Install munge packages
+  ansible.builtin.apt:
+    name:
+      - munge
+      - libmunge-dev
+    state: present
+
+# Remove the local Munge identity only when a directory service is authoritative.
+
+- name: Check if munge user/group are local
+  ansible.builtin.shell: |
+    if grep -q '^munge:' /etc/passwd; then echo "munge_user"; fi
+    if grep -q '^munge:' /etc/group; then echo "munge_group"; fi
+  register: munge_local_check
+  changed_when: false
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+
+- name: Stop munge before user cleanup safely
+  ansible.builtin.shell: |
+    changed=0
+    if systemctl is-active --quiet munge 2>/dev/null; then
+      systemctl stop munge 2>/dev/null
+      changed=1
+    fi
+    if pkill -x munged 2>/dev/null; then changed=1; fi
+    if [ $changed -eq 1 ]; then echo changed; sleep 1; fi
+  register: stop_munge_cleanup
+  changed_when: "'changed' in stop_munge_cleanup.stdout"
+  when: 
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+    - "'munge_user' in munge_local_check.stdout | default('') or 'munge_group' in munge_local_check.stdout | default('')"
+
+- name: Remove local munge user (LDAP will provide it)
+  ansible.builtin.user:
+    name: munge
+    state: absent
+    remove: true
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+    - "'munge_user' in munge_local_check.stdout | default('')"
+
+- name: Remove local munge group (LDAP will provide it)
+  ansible.builtin.group:
+    name: munge
+    state: absent
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+    - "'munge_group' in munge_local_check.stdout | default('')"
+
+- name: Clear SSSD/NSCD cache after removing local user
+  ansible.builtin.shell: sss_cache -u munge -g munge 2>/dev/null || systemctl restart sssd 2>/dev/null || true
+  changed_when: false
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+    - "'munge_user' in munge_local_check.stdout | default('') or 'munge_group' in munge_local_check.stdout | default('')"
+
+- name: Wait for munge user to be available via directory service (LDAP)
+  ansible.builtin.shell: getent passwd munge
+  register: munge_ldap_check
+  retries: 10
+  delay: 2
+  until: munge_ldap_check.rc == 0
+  changed_when: false
+  when:
+    - ansible_virtualization_type != 'docker'
+    - slurm_use_directory_users | default(false) | bool
+
+- name: Verify munge UID matches expected value
+  ansible.builtin.shell: id -u munge
+  register: munge_uid_check
+  changed_when: false
+  failed_when: munge_uid_check.rc != 0 or (munge_uid_check.stdout | default('0') | int != munge_uid)
+  when: ansible_virtualization_type != 'docker'
+
+- name: Verify munge GID matches expected value
+  ansible.builtin.shell: id -g munge
+  register: munge_gid_check
+  changed_when: false
+  failed_when: munge_gid_check.rc != 0 or (munge_gid_check.stdout | default('0') | int != munge_gid)
+  when: ansible_virtualization_type != 'docker'
+
+- name: Display munge user info
+  ansible.builtin.debug:
+    msg: "munge user: uid={{ munge_uid_check.stdout | default('N/A') }}, gid={{ munge_gid_check.stdout | default('N/A') }}"
+  when: ansible_virtualization_type != 'docker'
+
+- name: Ensure munge directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: munge
+    group: munge
+    mode: '0700'
+  loop:
+    - /etc/munge
+    - /var/log/munge
+    - /var/lib/munge
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Ensure /run/munge directory exists with correct permissions
+  ansible.builtin.file:
+    path: /run/munge
+    state: directory
+    owner: munge
+    group: munge
+    mode: '0755'  # The socket directory must be searchable by all users.
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Copy munge key from controller
+  ansible.builtin.copy:
+    src: "{{ munge_key_source }}"
+    dest: /etc/munge/munge.key
+    owner: munge
+    group: munge
+    mode: '0400'
+  notify: Restart munge
+
+- name: Ensure munge log file exists with correct ownership
+  ansible.builtin.copy:
+    dest: /var/log/munge/munged.log
+    content: ""
+    force: false
+    owner: munge
+    group: munge
+    mode: '0640'
+
+- name: Ensure munge directories have correct ownership
+  ansible.builtin.file:
+    path: "{{ item }}"
+    owner: munge
+    group: munge
+    recurse: true
+  loop:
+    - /etc/munge
+    - /var/log/munge
+    - /var/lib/munge
+    - /run/munge
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Start munge service (systemd)
+  ansible.builtin.service:
+    name: munge
+    state: started
+    enabled: true
+  when: ansible_virtualization_type != 'docker'
+
+- name: Check if munged is already running (Docker environment)
+  ansible.builtin.command: pgrep munged
+  register: munged_running
+  changed_when: false
+  failed_when: false
+  when: ansible_virtualization_type == 'docker'
+
+- name: Start munge daemon manually (Docker environment)
+  ansible.builtin.shell: |
+    munged --force
+  when:
+    - ansible_virtualization_type == 'docker'
+    - munged_running.rc != 0
+
+- name: Verify munge is working
+  ansible.builtin.shell: munge -n | unmunge | grep STATUS
+  register: munge_test
+  changed_when: false
+  failed_when: "'Success' not in munge_test.stdout"
+  ignore_errors: true

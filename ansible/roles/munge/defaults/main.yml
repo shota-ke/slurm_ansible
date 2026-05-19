@@ -1,0 +1,3 @@
+
+# Override from group_vars or host_vars if your key is stored elsewhere.
+munge_key_source: "munge.key"  # Relative to this role's files/ directory.

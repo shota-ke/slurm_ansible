@@ -1,0 +1,176 @@
+---
+- name: Install required packages for Grafana
+  ansible.builtin.apt:
+    name:
+      - apt-transport-https
+      - software-properties-common
+      - wget
+    state: present
+
+- name: Add Grafana GPG key
+  ansible.builtin.get_url:
+    url: https://apt.grafana.com/gpg.key
+    dest: /usr/share/keyrings/grafana.key
+    mode: '0644'
+
+- name: Add Grafana repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/grafana.key] https://apt.grafana.com stable main"
+    state: present
+    filename: grafana
+
+- name: Install Grafana
+  ansible.builtin.apt:
+    name: grafana
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Ensure Grafana log directory exists
+  ansible.builtin.file:
+    path: /var/log/grafana
+    state: directory
+    owner: grafana
+    group: grafana
+    mode: '0755'
+
+- name: Ensure Grafana data directory exists
+  ansible.builtin.file:
+    path: /var/lib/grafana
+    state: directory
+    owner: grafana
+    group: grafana
+    mode: '0755'
+
+- name: Check Grafana status in supervisor (docker mode)
+  ansible.builtin.shell: supervisorctl status grafana 2>/dev/null | awk '{print $2}' || true
+  register: grafana_supervisor_status
+  changed_when: false
+  failed_when: false
+  when: slurm_docker_mode | default(false) | bool
+
+- name: Stop package-managed grafana-server before supervisor takeover (docker mode)
+  ansible.builtin.service:
+    name: grafana-server
+    state: stopped
+    enabled: false
+  failed_when: false
+  when:
+    - slurm_docker_mode | default(false) | bool
+    - grafana_supervisor_status.stdout != "RUNNING"
+
+- name: Install supervisor
+  ansible.builtin.apt:
+    name: supervisor
+    state: present
+    update_cache: yes
+    cache_valid_time: 3600
+  when: slurm_docker_mode | default(false) | bool
+
+- name: Ensure supervisor is running
+  ansible.builtin.service:
+    name: supervisor
+    state: started
+  ignore_errors: true
+  when: slurm_docker_mode | default(false) | bool
+
+- name: Create supervisor config for Grafana
+  ansible.builtin.copy:
+    dest: /etc/supervisor/conf.d/grafana.conf
+    content: |
+      [program:grafana]
+      command=/usr/sbin/grafana-server --config=/etc/grafana/grafana.ini --homepath=/usr/share/grafana cfg:default.paths.logs=/var/log/grafana cfg:default.paths.data=/var/lib/grafana cfg:default.paths.plugins=/var/lib/grafana/plugins cfg:default.paths.provisioning=/etc/grafana/provisioning
+      user=grafana
+      autostart=true
+      autorestart=true
+
+      stderr_logfile=/var/log/grafana/err.log
+      stdout_logfile=/var/log/grafana/out.log
+      startretries=3
+      startsecs=10
+  register: grafana_super_conf
+  notify: Restart grafana
+  when: slurm_docker_mode | default(false) | bool
+
+- name: Update supervisor
+  ansible.builtin.shell: supervisorctl reread && supervisorctl update
+  when:
+    - slurm_docker_mode | default(false) | bool
+    - grafana_super_conf.changed
+  changed_when: true
+
+- name: Remove supervisor config for Grafana in non-docker mode
+  ansible.builtin.file:
+    path: /etc/supervisor/conf.d/grafana.conf
+    state: absent
+  register: grafana_super_conf_removed
+  when: not (slurm_docker_mode | default(false) | bool)
+
+- name: Update supervisor after Grafana config removal (non-docker mode)
+  ansible.builtin.shell: supervisorctl reread && supervisorctl update
+  when:
+    - not (slurm_docker_mode | default(false) | bool)
+    - grafana_super_conf_removed.changed
+  changed_when: true
+  failed_when: false
+
+- name: Ensure grafana-server service is enabled and running (non-docker mode)
+  ansible.builtin.service:
+    name: grafana-server
+    state: started
+    enabled: true
+  when: not (slurm_docker_mode | default(false) | bool)
+
+
+- name: Configure Prometheus datasource
+  ansible.builtin.copy:
+    dest: /etc/grafana/provisioning/datasources/prometheus.yml
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          uid: P1809_PROMETHEUS
+          url: http://localhost:9090
+          isDefault: true
+
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart grafana
+
+- name: Create provisioning dashboards directory
+  ansible.builtin.file:
+    path: /etc/grafana/provisioning/dashboards
+    state: directory
+    owner: grafana
+    group: grafana
+    mode: '0755'
+
+- name: Configure dashboard provisioning
+  ansible.builtin.copy:
+    src: dashboard_provisioning.yml
+    dest: /etc/grafana/provisioning/dashboards/default.yml
+    owner: grafana
+    group: grafana
+    mode: '0644'
+  notify: Restart grafana
+
+- name: Create dashboards directory
+  ansible.builtin.file:
+    path: /var/lib/grafana/dashboards
+    state: directory
+    owner: grafana
+    group: grafana
+    mode: '0755'
+
+- name: Copy dashboards
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /var/lib/grafana/dashboards/
+    owner: grafana
+    group: grafana
+    mode: '0644'
+  with_fileglob:
+    - "*.json"
+  notify: Restart grafana

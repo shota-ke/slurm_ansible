@@ -1,0 +1,25 @@
+---
+# SSH config role defaults.
+
+# Groups allowed to log in over SSH.
+ssh_allowed_groups:
+  - slurm-admin
+  - sudo
+
+# Address ranges where password authentication is exceptionally allowed.
+# Empty means no Match block is created.
+ssh_password_auth_networks: []
+
+# SSH security settings.
+ssh_permit_root_login: "no"
+ssh_pubkey_authentication: "yes"
+ssh_kbd_interactive_authentication: "no"
+ssh_x11_forwarding: "yes"
+ssh_use_pam: "yes"
+
+# AuthorizedKeysCommand, useful for SSSD-backed SSH keys.
+ssh_authorized_keys_command: "/usr/bin/sss_ssh_authorizedkeys"
+ssh_authorized_keys_command_user: "root"
+
+# SSH Service Name (Ubuntu/Debian: ssh, RHEL/CentOS: sshd)
+ssh_service_name: "ssh"

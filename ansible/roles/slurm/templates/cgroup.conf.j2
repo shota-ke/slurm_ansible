@@ -1,0 +1,14 @@
+# cgroup.conf - SLURM cgroup configuration
+# {{ ansible_managed }}
+
+{% if slurm_docker_mode | default(false) %}
+# Docker mode: disable cgroup integration.
+CgroupPlugin=disabled
+{% else %}
+# Production mode: use cgroup/v2.
+CgroupPlugin={{ slurm_cgroup_plugin | default('cgroup/v2') }}
+ConstrainCores=yes
+ConstrainRAMSpace=yes
+ConstrainDevices=yes
+ConstrainSwapSpace=no
+{% endif %}

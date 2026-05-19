@@ -1,0 +1,17 @@
+---
+# Munge Role Handlers
+
+- name: Restart munge
+  ansible.builtin.service:
+    name: munge
+    state: restarted
+  when: ansible_virtualization_type != 'docker'
+
+- name: Restart munge
+  ansible.builtin.shell: |
+    pkill munged || true
+    sleep 1
+    munged --force
+  when: ansible_virtualization_type == 'docker'
+
+

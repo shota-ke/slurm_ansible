@@ -1,0 +1,7 @@
+---
+# SlurmDBD Role Handlers
+
+- name: Restart slurmdbd
+  ansible.builtin.shell: |
+    supervisorctl restart slurmdbd || true
+  changed_when: false

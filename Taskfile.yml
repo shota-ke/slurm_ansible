@@ -1,0 +1,195 @@
+# https://taskfile.dev
+version: '3'
+
+dotenv: ['.env', '.env.local']
+
+vars:
+  ENV: '{{.ENV | default "prod"}}'
+  CONTROL_NODE: '{{.CONTROL_NODE | default "controller"}}'
+  _ANSIBLE_INVENTORY: '{{if eq .ENV "docker"}}-i inventory/hosts.docker.yml{{else}}-i inventory/hosts.yml{{end}}'
+  _DEV_ANSIBLE_INVENTORY: '-i inventory/hosts.docker.yml'
+  
+  # Command prefix. Docker mode runs commands inside the control container.
+  _EXEC: '{{if eq .ENV "docker"}}docker compose exec -e ANSIBLE_BECOME_ASK_PASS=False {{.CONTROL_NODE}}{{else}}cd ansible &&{{end}}'
+  
+  NODE_GPU1: gpu1
+  NODE_GPU2: gpu2
+  NODE_CPU1: cpu1
+
+tasks:
+  default:
+    desc: Show available tasks
+    cmds:
+      - |
+        echo "Usage: task [command]"
+        echo ""
+        echo "Production (default):"
+        echo "  task deploy           Apply the full cluster playbook"
+        echo "  task status           Show cluster status (sinfo, squeue)"
+        echo "  task stop             Stop Slurm services"
+        echo ""
+        echo "Docker development:"
+        echo "  task dev:up          Start containers"
+        echo "  task dev:bootstrap   Run optional bootstrap"
+        echo "  task dev:deploy      Apply Ansible inside Docker"
+        echo "  task dev:clean       Rebuild the Docker environment"
+        echo "  task dev:shell       Open a shell on the control node"
+        echo ""
+      - task --list
+    silent: true
+
+  # ==========================================
+  # Dev (Docker) Environment Tasks
+  # ==========================================
+  dev:deploy:
+    desc: '[Dev] Run the Ansible playbook in Docker'
+    cmds:
+      - docker compose exec -e ANSIBLE_BECOME_ASK_PASS=False {{.CONTROL_NODE}} ansible-playbook {{._DEV_ANSIBLE_INVENTORY}} playbooks/site.yml {{.CLI_ARGS}}
+      - task: dev:sync-config
+      - task: internal:restart-docker-services
+
+  dev:up:
+    desc: '[Dev] Start containers and generate local keys'
+    deps: [internal:init-keys]
+    cmds:
+      - docker compose up -d
+    silent: true
+
+  dev:down:
+    desc: '[Dev] Stop containers'
+    cmds:
+      - docker compose down
+    silent: true
+
+
+  dev:clean:
+    desc: '[Dev] Reset and rebuild the Docker environment'
+    deps: [internal:init-keys]
+    cmds:
+      - docker compose down
+      - docker compose build --no-cache
+      - docker compose up -d
+
+
+  dev:shell:
+    desc: '[Dev] Open a shell on the control node'
+    cmds:
+      - docker compose exec {{.CONTROL_NODE}} bash
+    interactive: true
+
+
+  dev:logs:
+    desc: '[Dev] Follow container logs'
+    cmds:
+      - docker compose logs -f
+
+
+  dev:bootstrap:
+    desc: '[Dev] Run optional bootstrap'
+    cmds:
+      - task: dev:setup-ansible
+
+  dev:setup-ansible:
+    internal: true
+    desc: '[Dev] Bootstrap Ansible dependencies'
+    cmds:
+      - docker compose exec {{.CONTROL_NODE}} bash /ansible/scripts/dev_setup_controller_slurm.sh
+
+  # ==========================================
+  # Prod (Production) Environment Tasks
+  # ==========================================
+  ping:
+    desc: '[Prod] Check Ansible connectivity to all nodes'
+    cmds:
+      - '{{._EXEC}} ansible {{._ANSIBLE_INVENTORY}} all -m ping'
+
+  deploy:
+    desc: '[Prod] Run the Ansible playbook'
+    cmds:
+      - '{{._EXEC}} ansible-playbook {{._ANSIBLE_INVENTORY}} playbooks/site.yml {{.CLI_ARGS}}'
+
+  status:
+    desc: '[Prod/Dev] Show cluster status'
+    cmds:
+      - '{{._EXEC}} /usr/local/bin/sinfo'
+      - '{{._EXEC}} /usr/local/bin/squeue'
+
+  dev:sync-config:
+    internal: true
+    desc: '[Dev] Sync generated configs from compute node to control node'
+    cmds:
+      - docker compose exec {{.CONTROL_NODE}} scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ansible@{{.NODE_GPU1}}:/usr/local/etc/slurm.conf /usr/local/etc/slurm.conf
+      - docker compose exec {{.CONTROL_NODE}} scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ansible@{{.NODE_GPU1}}:/usr/local/etc/gres.conf /usr/local/etc/gres.conf
+      - docker compose exec {{.CONTROL_NODE}} scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ansible@{{.NODE_GPU1}}:/usr/local/etc/cgroup.conf /usr/local/etc/cgroup.conf
+      - echo "Config synced."
+
+  internal:restart-docker-services:
+    internal: true
+    desc: '[Dev] Restart Slurm services in Docker'
+    cmds:
+      - docker compose exec {{.CONTROL_NODE}} bash -c "pkill slurmctld || true; /usr/local/sbin/slurmctld"
+      - task: internal:restart-node-slurmd
+        vars: { TARGET: '{{.NODE_GPU1}}', ENV: 'docker' }
+      - task: internal:restart-node-slurmd
+        vars: { TARGET: '{{.NODE_GPU2}}', ENV: 'docker' }
+      - task: internal:restart-node-slurmd
+        vars: { TARGET: '{{.NODE_CPU1}}', ENV: 'docker' }
+      - sleep 2
+
+
+  stop:
+    desc: '[Slurm] Stop Slurm services'
+    cmds:
+      - |
+        echo "=== Stopping Slurm services ==="
+        {{if eq .ENV "docker"}}
+        echo "Stopping slurmdbd (supervisor)..."
+        docker compose exec {{.CONTROL_NODE}} supervisorctl stop slurmdbd 2>/dev/null || true
+        echo "Stopping slurmctld..."
+        docker compose exec {{.CONTROL_NODE}} bash -c "pkill slurmctld || true"
+        echo "Stopping slurmd on compute nodes..."
+        docker compose exec {{.NODE_GPU1}} bash -c "pkill slurmd || true" 2>/dev/null || true
+        docker compose exec {{.NODE_GPU2}} bash -c "pkill slurmd || true" 2>/dev/null || true
+        docker compose exec {{.NODE_CPU1}} bash -c "pkill slurmd || true" 2>/dev/null || true
+        {{else}}
+        echo "Stopping slurmdbd (supervisor)..."
+        sudo supervisorctl stop slurmdbd 2>/dev/null || true
+        echo "Stopping slurmctld (systemd)..."
+        sudo systemctl stop slurmctld 2>/dev/null || true
+        echo "Stopping slurmd (systemd)..."
+        sudo systemctl stop slurmd 2>/dev/null || true
+        echo "Killing remaining SLURM processes..."
+        sudo pkill -f 'slurm(ctld|dbd|d)' 2>/dev/null || true
+        sleep 1
+        {{end}}
+        echo ""
+        echo "=== Process check ==="
+        pgrep -a 'slurm' && echo "Slurm processes are still running" || echo "All Slurm processes stopped"
+
+  # ==========================================
+  # Internal Helpers
+  # ==========================================
+  internal:restart-node-slurmd:
+    internal: true
+    desc: Restart slurmd on one node
+    cmds:
+      - |
+        {{if eq .ENV "docker"}}
+        docker compose exec {{.TARGET}} bash -c "pkill slurmd || true; /usr/local/sbin/slurmd"
+        {{else}}
+        echo "Restarting slurmd on {{.TARGET}}..."
+        ssh ansible@{{.TARGET}} "sudo pkill slurmd || true; sudo /usr/local/sbin/slurmd"
+        {{end}}
+
+  internal:init-keys:
+    internal: true
+    cmds:
+      - mkdir -p ansible/logs secrets/ssh_user secrets/ssh_host/{{.NODE_GPU1}} secrets/ssh_host/{{.NODE_GPU2}} secrets/ssh_host/{{.NODE_CPU1}} secrets/munge
+      - 'test -f secrets/ssh_user/id_rsa || ssh-keygen -t rsa -b 4096 -f secrets/ssh_user/id_rsa -N "" -C "ansible@docker"'
+      - chmod 600 secrets/ssh_user/id_rsa
+      - 'test -f secrets/munge/munge.key || dd if=/dev/urandom of=secrets/munge/munge.key bs=1 count=1024'
+      - chmod 400 secrets/munge/munge.key
+      - mkdir -p ansible/roles/munge/files
+      - rm -f ansible/roles/munge/files/munge.key
+      - cp secrets/munge/munge.key ansible/roles/munge/files/munge.key
+      - chmod 400 ansible/roles/munge/files/munge.key

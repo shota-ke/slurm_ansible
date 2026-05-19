@@ -1,0 +1,71 @@
+---
+all:
+  hosts:
+    controller:
+      ansible_connection: local
+      ansible_python_interpreter: /usr/bin/python3
+
+    gpu1:
+      ansible_host: gpu1
+
+    gpu2:
+      ansible_host: gpu2
+
+    cpu1:
+      ansible_host: cpu1
+
+  vars:
+    ansible_user: ansible
+    ansible_port: 22
+    ansible_ssh_private_key_file: /root/.ssh/id_rsa
+    ansible_python_interpreter: /usr/bin/python3
+
+    cuda_version: "12-6"
+    slurm_version: "24.11.6"
+    slurm_cluster_name: "example-cluster"
+    slurm_controller_host: "controller"
+    slurm_controller_ip: "controller"
+    slurm_uid: 64120
+    slurm_gid: 64120
+    munge_uid: 64121
+    munge_gid: 64121
+    slurm_docker_mode: true
+    slurm_discovery_cache_dir: "host_vars_docker"
+    slurm_use_directory_users: false
+
+    slurm_account_name: "research"
+    slurm_account_description: "Research group"
+    slurm_account_organization: "Example organization"
+    slurm_account_group: "research"
+
+    slurm_partitions:
+      - name: gpu
+        group: gpu_servers
+        default: "YES"
+        max_time: "UNLIMITED"
+      - name: cpu
+        group: cpu_servers
+        default: "NO"
+        max_time: "UNLIMITED"
+
+  children:
+    gpu_servers:
+      hosts:
+        gpu1:
+        gpu2:
+      vars:
+        slurm_enable_slurmd: true
+        slurm_enable_slurmctld: false
+
+    cpu_servers:
+      hosts:
+        cpu1:
+      vars:
+        slurm_enable_slurmd: true
+        slurm_enable_slurmctld: false
+
+    control_servers:
+      hosts:
+        controller:
+          slurm_enable_slurmd: false
+          slurm_enable_slurmctld: true
